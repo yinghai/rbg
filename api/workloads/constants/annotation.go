@@ -88,6 +88,17 @@ const (
 	DiscoveryConfigModeAnnotationKey = RBGPrefix + "discovery-config-mode"
 )
 
+// BlueGreen deployment annotations
+const (
+	// BlueGreenPromoteAnnotation triggers promotion to the next step.
+	// Set value to the target step number (e.g., "2") or "full" to complete.
+	BlueGreenPromoteAnnotation = RBGPrefix + "blue-green-promote"
+
+	// BlueGreenRollbackAnnotation triggers rollback to old generation.
+	// Set value to "true" to initiate rollback.
+	BlueGreenRollbackAnnotation = RBGPrefix + "blue-green-rollback"
+)
+
 // Lifecycle management annotations
 const (
 	// RoleInstanceSetLifecycleStateKey identifies the lifecycle state of a RoleInstance (stored in labels)

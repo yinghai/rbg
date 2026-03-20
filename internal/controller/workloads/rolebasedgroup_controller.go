@@ -54,6 +54,7 @@ import (
 	lwsv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/bluegreen"
 	"sigs.k8s.io/rbgs/pkg/coordination/coordinationscaling"
 	"sigs.k8s.io/rbgs/pkg/dependency"
 	"sigs.k8s.io/rbgs/pkg/discovery"
@@ -192,9 +193,23 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	// Step 5: Calculate coordination strategies for scaling and rolling update
 	// Coordination configuration is now fetched from CoordinatedPolicy CR with the same name/namespace.
-	scalingTargets, rollingUpdateStrategies, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses)
+	scalingTargets, rollingUpdateStrategies, blueGreenRoles, blueGreenResult, err := r.handleCoordinationStrategies(ctx, rbg, roleStatuses)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	// If blue-green returned a requeue, propagate it
+	if blueGreenResult != nil && blueGreenResult.Requeue {
+		requeueAfter := blueGreenResult.RequeueAfter
+		if requeueAfter == 0 {
+			requeueAfter = 5 * time.Second
+		}
+		// Still continue with the rest of reconciliation for non-blue-green roles,
+		// but ensure we requeue.
+		defer func() {
+			// The final return is set below
+		}()
+		_ = requeueAfter // used below
 	}
 
 	// Step 6: Reconcile PodGroup for gang scheduling (annotation-driven).
@@ -204,7 +219,8 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// Step 7: Reconcile roles, do create/update actions for roles.
-	if err := r.reconcileRoles(ctx, rbg, expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies); err != nil {
+	// Skip roles managed by blue-green deployment.
+	if err := r.reconcileRoles(ctx, rbg, expectedRolesRevisionHash, scalingTargets, rollingUpdateStrategies, blueGreenRoles); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -214,6 +230,16 @@ func (r *RoleBasedGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	r.recorder.Event(rbg, corev1.EventTypeNormal, Succeed, "ReconcileSucceed")
+
+	// Requeue if blue-green needs it
+	if blueGreenResult != nil && blueGreenResult.Requeue {
+		requeueAfter := blueGreenResult.RequeueAfter
+		if requeueAfter == 0 {
+			requeueAfter = 5 * time.Second
+		}
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	}
+
 	return ctrl.Result{}, nil
 }
 
@@ -435,6 +461,7 @@ func (r *RoleBasedGroupReconciler) reconcileRoles(
 	expectedRolesRevisionHash map[string]string,
 	scalingTargets map[string]int32,
 	rollingUpdateStrategies map[string]workloadsv1alpha2.RollingUpdate,
+	blueGreenRoles map[string]bool,
 ) error {
 	// Process roles in dependency order
 	dependencyManager := dependency.NewDefaultDependencyManager(r.scheme, r.client)
@@ -449,6 +476,11 @@ func (r *RoleBasedGroupReconciler) reconcileRoles(
 		var errs error
 
 		for _, role := range roleList {
+			// Skip roles managed by blue-green deployment
+			if blueGreenRoles[role.Name] {
+				continue
+			}
+
 			logger := log.FromContext(ctx)
 			roleCtx := log.IntoContext(ctx, logger.WithValues("role", role.Name))
 
@@ -922,22 +954,34 @@ func (r *RoleBasedGroupReconciler) CheckCrdExists() error {
 	return nil
 }
 
-// handleCoordinationStrategies calculates coordination scaling targets and rolling update strategies.
+// handleCoordinationStrategies calculates coordination scaling targets, rolling update strategies,
+// and blue-green deployment state.
 // It fetches CoordinatedPolicy CR with the same name and namespace as the RBG.
 func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 	ctx context.Context,
 	rbg *workloadsv1alpha2.RoleBasedGroup,
 	roleStatuses []workloadsv1alpha2.RoleStatus,
-) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, error) {
+) (map[string]int32, map[string]workloadsv1alpha2.RollingUpdate, map[string]bool, *bluegreen.ReconcileResult, error) {
 	// Fetch CoordinatedPolicy CR with the same name and namespace
 	coordinatedPolicy := &workloadsv1alpha2.CoordinatedPolicy{}
 	err := r.client.Get(ctx, types.NamespacedName{Name: rbg.Name, Namespace: rbg.Namespace}, coordinatedPolicy)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			// No CoordinatedPolicy found, return empty maps
-			return nil, nil, nil
+			return nil, nil, nil, nil, nil
 		}
-		return nil, nil, err
+		return nil, nil, nil, nil, err
+	}
+
+	// Handle blue-green policies first
+	bgReconciler := bluegreen.NewReconciler(r.client)
+	bgResult, err := bgReconciler.ReconcileBlueGreen(ctx, rbg, coordinatedPolicy)
+	if err != nil {
+		r.recorder.Eventf(
+			rbg, corev1.EventTypeWarning, FailedBlueGreenReconcile,
+			"Failed to reconcile blue-green for %s: %v", rbg.Name, err,
+		)
+		return nil, nil, nil, nil, err
 	}
 
 	// Calculate target replicas for coordination scaling
@@ -947,7 +991,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 			rbg, corev1.EventTypeWarning, FailedCalculateScaling,
 			"Failed to calculate scaling targets for %s: %v", rbg.Name, err,
 		)
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	// Calculate the rolling update strategy for all coordination specifications.
@@ -957,10 +1001,15 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 			rbg, corev1.EventTypeWarning, FailedUpdateStatus,
 			"Failed to update status for %s: %v", rbg.Name, err,
 		)
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
-	return scalingTargets, rollingUpdateStrategies, nil
+	var blueGreenRoles map[string]bool
+	if bgResult != nil {
+		blueGreenRoles = bgResult.BlueGreenRoles
+	}
+
+	return scalingTargets, rollingUpdateStrategies, blueGreenRoles, bgResult, nil
 }
 
 // CalculateScalingForAllCoordination calculates target replicas for each role based on CoordinatedPolicy scaling strategies.

@@ -21,6 +21,7 @@ const (
 	// InvalidGangSchedulingAnnotations is emitted when group-gang-scheduling and
 	// role-instance-gang-scheduling annotations are set simultaneously on the same RBG.
 	InvalidGangSchedulingAnnotations = "InvalidGangSchedulingAnnotations"
+	FailedBlueGreenReconcile         = "FailedBlueGreenReconcile"
 )
 
 // rbg-scaling-adapter events

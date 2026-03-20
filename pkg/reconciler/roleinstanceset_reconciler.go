@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	workloadsv1alpha2client "sigs.k8s.io/rbgs/client-go/applyconfiguration/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/bluegreen"
 	"sigs.k8s.io/rbgs/pkg/scheduler"
 	"sigs.k8s.io/rbgs/pkg/utils"
 )
@@ -424,6 +425,73 @@ func (r *RoleInstanceSetReconciler) CheckWorkloadReady(
 		return true, nil
 	}
 	return roleInstanceSet.Status.ReadyReplicas == *roleInstanceSet.Spec.Replicas, nil
+}
+
+// ReconcilePreviewRoleInstanceSet creates or updates a preview (new-gen) RoleInstanceSet
+// for blue-green deployment. The preview RIS uses the same spec as the active one but
+// with different labels and a separate name.
+func (r *RoleInstanceSetReconciler) ReconcilePreviewRoleInstanceSet(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	role *workloadsv1alpha2.RoleSpec,
+	replicas int32,
+	revisionKey string,
+) error {
+	logger := log.FromContext(ctx)
+	logger.V(1).Info("Reconciling preview RoleInstanceSet for blue-green", "role", role.Name, "replicas", replicas)
+
+	previewRole := role.DeepCopy()
+	previewRole.Replicas = &replicas
+
+	roleInstanceSetApplyConfig, err := r.constructRoleInstanceSetApplyConfiguration(ctx, rbg, previewRole, nil, revisionKey)
+	if err != nil {
+		return fmt.Errorf("constructing preview RIS apply config: %w", err)
+	}
+
+	// Override name to preview name
+	previewName := bluegreen.GetPreviewWorkloadName(rbg, role)
+	roleInstanceSetApplyConfig.Name = &previewName
+
+	// Add blue-green labels
+	if roleInstanceSetApplyConfig.Labels == nil {
+		roleInstanceSetApplyConfig.Labels = make(map[string]string)
+	}
+	roleInstanceSetApplyConfig.Labels[constants.BlueGreenGenerationLabelKey] = constants.BlueGreenGenerationPreview
+	roleInstanceSetApplyConfig.Labels[constants.BlueGreenRevisionLabelKey] = revisionKey
+
+	if err := utils.PatchObjectApplyConfiguration(ctx, r.client, roleInstanceSetApplyConfig, utils.PatchSpec); err != nil {
+		return fmt.Errorf("patching preview RIS %s: %w", previewName, err)
+	}
+
+	return nil
+}
+
+// GetActiveRoleInstanceSet returns the currently active (old-gen) RoleInstanceSet for a role.
+func (r *RoleInstanceSetReconciler) GetActiveRoleInstanceSet(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	role *workloadsv1alpha2.RoleSpec,
+) (*workloadsv1alpha2.RoleInstanceSet, error) {
+	ris := &workloadsv1alpha2.RoleInstanceSet{}
+	err := r.client.Get(ctx, types.NamespacedName{
+		Name:      rbg.GetWorkloadName(role),
+		Namespace: rbg.Namespace,
+	}, ris)
+	return ris, err
+}
+
+// GetPreviewRoleInstanceSet returns the preview (new-gen) RoleInstanceSet for a role.
+func (r *RoleInstanceSetReconciler) GetPreviewRoleInstanceSet(
+	ctx context.Context,
+	rbg *workloadsv1alpha2.RoleBasedGroup,
+	role *workloadsv1alpha2.RoleSpec,
+) (*workloadsv1alpha2.RoleInstanceSet, error) {
+	ris := &workloadsv1alpha2.RoleInstanceSet{}
+	err := r.client.Get(ctx, types.NamespacedName{
+		Name:      bluegreen.GetPreviewWorkloadName(rbg, role),
+		Namespace: rbg.Namespace,
+	}, ris)
+	return ris, err
 }
 
 func (r *RoleInstanceSetReconciler) CleanupOrphanedWorkloads(

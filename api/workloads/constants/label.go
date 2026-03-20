@@ -76,6 +76,22 @@ const (
 	RoleInstanceDeleteLabelKey = RBGPrefix + "role-instance-delete"
 )
 
+// BlueGreen deployment labels
+const (
+	// BlueGreenGenerationLabelKey distinguishes active vs preview RoleInstanceSets during blue-green rollout.
+	// Values: "active" or "preview".
+	BlueGreenGenerationLabelKey = RBGPrefix + "blue-green-generation"
+
+	// BlueGreenRevisionLabelKey stores the revision hash for a blue-green generation.
+	BlueGreenRevisionLabelKey = RBGPrefix + "blue-green-revision"
+)
+
+// BlueGreen generation label values
+const (
+	BlueGreenGenerationActive  = "active"
+	BlueGreenGenerationPreview = "preview"
+)
+
 // Component level labels
 const (
 	// ComponentNameLabelKey identifies the component name (e.g., leader/worker/coordinator)

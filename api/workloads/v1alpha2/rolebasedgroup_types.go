@@ -405,6 +405,9 @@ const (
 
 	// RoleBasedGroupRestartInProgress means rbg is restarting.
 	RoleBasedGroupRestartInProgress RoleBasedGroupConditionType = "RestartInProgress"
+
+	// RoleBasedGroupBlueGreenInProgress means rbg is performing a blue-green deployment.
+	RoleBasedGroupBlueGreenInProgress RoleBasedGroupConditionType = "BlueGreenInProgress"
 )
 
 // +kubebuilder:object:root=true
